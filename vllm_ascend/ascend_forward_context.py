@@ -84,7 +84,46 @@ def get_mrv2_in_profile_run() -> bool:
     return _MRV2_IN_PROFILE_RUN.get()
 
 
+def is_draft_model(vllm_config: VllmConfig) -> bool:
+    """Whether ``vllm_config`` belongs to a nested speculative draft model.
+
+    The internal DSpark draft is rebuilt through ``VllmConfig.replace()``
+    (forcing PCP=1) before its architecture is rewritten to
+    DeepseekV41DSparkModel, so architecture/runner_type cannot always
+    identify it. The A2 eligibility gate requires the EP group to coincide with
+    a PCP axis of at least 2 ranks, so a PCP1 config seen while fused MC2 is
+    active can only be that draft; standalone PCP1 deployments fail MegaMoe
+    eligibility and keep ``enable_fused_mc2=0``, so they never reach this
+    heuristic.
+    """
+    model_config = vllm_config.model_config
+    if model_config is None:
+        return False
+    architectures = getattr(model_config, "architectures", None)
+    if not isinstance(architectures, (list, tuple)):
+        architectures = [getattr(model_config, "architecture", None)]
+    if getattr(model_config, "runner_type", None) == "draft" or "DeepseekV41DSparkModel" in architectures:
+        return True
+    parallel = getattr(vllm_config, "parallel_config", None)
+    return (
+        parallel is not None
+        and getattr(parallel, "prefill_context_parallel_size", 1) == 1
+        and get_ascend_config().enable_fused_mc2 == 1
+        and is_mega_moe_supported()
+        and get_current_hardware_profile().supports(HardwareCapability.CANN_MEGAMOE)
+    )
+
+
+_DRAFT_MODEL_IS = is_draft_model  # selector-safe alias
+
+
 def use_cann_megamoe(vllm_config: VllmConfig) -> bool:
+    # A2 shares one worker between the PCP8 MegaMoe target and the nested
+    # PCP1 DSpark draft; the draft keeps its ordinary MC2/GMM route.
+    if get_current_hardware_profile().moe_comm_policy is MoECommPolicy.CAPACITY_AND_EXPERT_DENSITY and is_draft_model(
+        vllm_config
+    ):
+        return False
     # TODO: drop the EP-size guard when MegaMoe supports larger EP sizes.
     return (
         is_mega_moe_supported()
@@ -326,12 +365,30 @@ def _select_capacity_and_expert_density_moe_comm_method(
     is_draft_model: bool = False,
     draft_moe_quant_type: QuantType = QuantType.NONE,
 ) -> MoECommType:
-    # Prefer FUSED_MC2 whenever the mega_moe operator is available and the
-    # profile grants CANN_MEGAMOE; a plain enable_fused_mc2=1 keeps the
-    # dispatch_ffn_combine path.
     if use_cann_megamoe(vllm_config):
-        return MoECommType.FUSED_MC2
-    if get_ascend_config().enable_fused_mc2 == 1 and get_ep_group().world_size <= 32:
+        if num_tokens is not None and num_tokens > _MEGA_MOE_TOKENS_PER_RANK_LIMIT:
+            logger.warning_once(
+                "MegaMoe per-rank token capacity (%d) exceeded by the local batch "
+                "(%d tokens); falling back to ALLGATHER for this step.",
+                _MEGA_MOE_TOKENS_PER_RANK_LIMIT,
+                num_tokens,
+            )
+            return MoECommType.ALLGATHER
+    # Plain enable_fused_mc2=1 keeps the dispatch_ffn_combine route -- but only for
+    # the model that owns the decision. The nested DSpark draft shares the published
+    # AscendConfig (enable_fused_mc2==1) while its W8A8 experts have neither a
+    # MegaMoe nor a dispatch-FFN-combine kernel on A2, so applying this clause to the
+    # draft selects FUSED_MC2 and dies on the missing aclnnDispatchFFNCombine symbol
+    # during profile_run. The draft keeps MC2/GMM. Note this selector's own parameter
+    # shadows the module-level is_draft_model predicate, so decide from the caller's
+    # flag when set and otherwise through an unshadowed alias of the predicate;
+    # platform.py selects without passing the flag at some sites, so the alias is
+    # load-bearing, not belt-and-braces.
+    if (
+        get_ascend_config().enable_fused_mc2 == 1
+        and get_ep_group().world_size <= 32
+        and not (is_draft_model or _DRAFT_MODEL_IS(vllm_config))
+    ):
         return MoECommType.FUSED_MC2
     num_experts = vllm_config.model_config.get_num_experts()
     ep_world_size = (

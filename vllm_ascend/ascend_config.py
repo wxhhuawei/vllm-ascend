@@ -20,6 +20,7 @@ import importlib.util
 import json
 import math
 import os
+import re
 from collections.abc import Iterator
 from contextlib import contextmanager
 from contextvars import ContextVar
@@ -33,7 +34,12 @@ from vllm.utils.math_utils import cdiv
 
 from vllm_ascend.config_utils import config
 from vllm_ascend.device.device_config import is_950
-from vllm_ascend.device.hardware_profile import DeviceAdaptorFamily, HardwareCapability, get_current_hardware_profile
+from vllm_ascend.device.hardware_profile import (
+    DeviceAdaptorFamily,
+    HardwareCapability,
+    MoECommPolicy,
+    get_current_hardware_profile,
+)
 from vllm_ascend.distributed.expert_transfer.expert_offload_config import validate_expert_offload_config
 from vllm_ascend.kv_trace.kv_trace_config import KVTraceConfig
 
@@ -42,6 +48,23 @@ if TYPE_CHECKING:
 
 _KVPP_SUPPORTED_CONNECTORS = ("MooncakeConnectorV2", "MooncakePushConnector", "AscendStoreConnector")
 _MEGA_MOE_SUPPORTED = None
+# CANN MegaMoe routing bounds for the A2 predicate: routed experts must split
+# evenly across EP ranks and never exceed the gating kernel's MAX_EXPERT_COUNT.
+_MEGA_MOE_MAX_EXPERTS = 2048
+# Only the Ascend W4A8 dynamic routed-expert weight layout is validated on A2.
+# Matched against the *routed expert* weight quant type resolved from the
+# ModelSlim per-parameter description, because a mixed checkpoint declares the
+# dense/attention recipes at the top level (this DeepSeek-V4.1 W4A8 build ships
+# W8A8 attention and FLOAT dense with W4A8_DYNAMIC experts).
+_A2_MEGA_MOE_MODEL_QUANT_TYPES = frozenset({"W4A8_DYNAMIC"})
+# The A2 MegaMoe kernel was validated against this architecture family; its input
+# layout is specific to it, so admitting another family is a code change, not a
+# deployment choice. Kept as a tuple so sibling variants are added by data.
+_A2_MEGA_MOE_MODEL_ARCHES = ("DeepseekV41ForCausalLM",)
+# The A2 operator dispatches PCP-sharded tokens, so the EP group must be a real
+# PCP split. Upper bound matches use_cann_megamoe's EP guard (world_size <= 64).
+_A2_MEGA_MOE_MIN_EP_SIZE = 2
+_A2_MEGA_MOE_MAX_EP_SIZE = 64
 
 
 def is_mega_moe_supported() -> bool:
@@ -927,11 +950,23 @@ class AscendConfig:
                 "enable_fused_mc2 and multistream_overlap_shared_expert "
                 "cannot be enabled at the same time. Setting multistream_overlap_shared_expert to False."
             )
-        if self.enable_fused_mc2 == 1 and self._megamoe_supported and not self._is_megamoe_supported_by_config(vc):
-            self.enable_fused_mc2 = 0
-            logger.warning_once(
-                "MegaMoe is not supported for this model config; additional_config.enable_fused_mc2 will be set to 0."
+        # A2 keeps additional AscendConfig-level preconditions that cannot be
+        # expressed in the static VllmConfig eligibility predicate.
+        a2_policy = get_current_hardware_profile().moe_comm_policy is MoECommPolicy.CAPACITY_AND_EXPERT_DENSITY
+        if self.enable_fused_mc2 == 1 and self._megamoe_supported:
+            a2_extra_ok = (
+                self.weight_nz_mode != 0
+                and not self.mix_placement
+                and self.eplb_config.mode != "dynamic"
+                and self.eplb_config.num_redundant_experts == 0
+                and self.eplb_config.expert_map_path is None
             )
+            if not (self._is_megamoe_supported_by_config(vc) and (not a2_policy or a2_extra_ok)):
+                self.enable_fused_mc2 = 0
+                logger.warning_once(
+                    "MegaMoe is not supported for this model config; "
+                    "additional_config.enable_fused_mc2 will be set to 0."
+                )
 
         # mlapo_keep_prefill_weights preconditions: the prefill weights are only
         # freed by MLAPO in the MLA attention path, so the keep switch is only
@@ -1189,13 +1224,158 @@ class AscendConfig:
         return False
 
     @staticmethod
-    def _is_megamoe_supported_by_config(vllm_config: VllmConfig) -> bool:
-        """Unified MegaMoe config eligibility check for A3 and A5.
+    def _resolve_a2_routed_expert_quant_type(vllm_config: VllmConfig) -> str | None:
+        """Quantization type of the routed-expert weights, as the A2 gate needs it.
 
-        The A3 and A5 MegaMoe operators are converging on the same supported
-        ranges, so this check intentionally uses one set of bounds for both
-        platforms. Where the operators currently differ, the stricter bound is
-        applied and the per-platform actuals are documented inline.
+        Two sources, in authority order:
+        1. The ModelSlim per-parameter description (``quant_model_description.json``),
+           loaded into ``vllm_config.quant_config.quant_description`` when the
+           checkpoint uses ``--quantization ascend``. This is authoritative because
+           a mixed checkpoint declares each tensor separately -- DeepSeek-V4.1-Flash
+           W4A8 ships ``layers.N.ffn.experts.K.w1/w2/w3.* = W4A8_DYNAMIC`` while its
+           attention projections are W8A8 and the dense trunk is FLOAT, so a
+           single top-level tag does not describe the experts.
+        2. The HF ``quantization_config.model_quant_type`` scalar, for checkpoints
+           that do declare the recipe that way, and for models whose expert key is
+           fused under a different prefix.
+
+        Returns None (never raises) when neither is available, so the caller
+        downgrades to the ordinary MoE route.
+        """
+        quant_cfg = getattr(vllm_config, "quant_config", None)
+        desc = getattr(quant_cfg, "quant_description", None)
+        if isinstance(desc, dict) and desc:
+            # Anchor to the *target* routed experts. An unanchored search also hits
+            # dspark/MTP draft expert tensors, which legitimately carry a different
+            # recipe and would make the set look heterogeneous.
+            routed = re.compile(r"^layers\.\d+\.ffn\.experts\.\d+\.w[123]\.(weight|scale_bias)$")
+            weight_types = set()
+            shard_types = set()
+            for k, v in desc.items():
+                m = routed.match(k)
+                if not m or not isinstance(v, str):
+                    continue
+                if m.group(1) == "weight":
+                    weight_types.add(v)
+                else:
+                    shard_types.add(v)
+            if weight_types:
+                # The .weight tensor is authoritative for the expert recipe; the
+                # scale_bias must agree with it, otherwise the layout is mixed.
+                if len(weight_types) == 1 and shard_types <= weight_types:
+                    return next(iter(weight_types))
+                return None
+        for attr in ("hf_quant_config",):
+            hf = getattr(vllm_config.model_config, attr, None)
+            if isinstance(hf, dict) and hf.get("model_quant_type"):
+                return str(hf["model_quant_type"])
+        hf_cfg = getattr(vllm_config.model_config, "hf_config", None)
+        qc = getattr(hf_cfg, "quantization_config", None) if hf_cfg is not None else None
+        if isinstance(qc, dict) and qc.get("model_quant_type"):
+            return str(qc["model_quant_type"])
+        return None
+
+    @staticmethod
+    def _is_a2_megamoe_supported_by_config(vllm_config: VllmConfig, model_architectures: list[str]) -> bool:
+        """Eligibility for the A2 (910B3) MegaMoe operator.
+
+        Gates on the *structural* preconditions of the A2 kernel rather than on
+        one exact deployment, so a differently sized rollout of the same
+        validated shape (PCP2/PCP4/PCP16, another expert count, another hidden
+        width) is accepted without a code change:
+
+        * The EP group must coincide with the prefill-context-parallel axis.
+          The operator's symmetric buffer dispatches the PCP-sharded token slice
+          of a request, so PCP has to actually shard (>= 2 ranks) and no other
+          axis may join the EP group: TP must not partition experts and DP must
+          not place independent request streams in it. The EP *rank count*
+          cannot express this -- vLLM computes ``ep_size = tp * dp * pcp``
+          (vllm/config/parallel.py), so a DP-only deployment with the same total
+          rank count yields an identical number while being a different data
+          layout. That is why the checks below are relations, not a product and
+          not an exact ``(1, 1, 8)`` tuple.
+        * Dimensions are bounded ranges with alignment, mirroring the unified
+          A3/A5 checks further down, so other DeepSeek-V4.1 variants inside the
+          operator's bounds are not excluded.
+
+        Only PCP=8 (8x910B3, DeepSeek-V4.1-Flash W4A8) has been measured
+        end-to-end. Other in-range sizes satisfy the same relations and are
+        accepted structurally, not because each has been validated; a size the
+        kernel itself rejects must fail at op registration and be added here as
+        an explicit bound rather than assumed.
+
+        Configurations outside this envelope return False so the caller
+        downgrades ``enable_fused_mc2`` to the ordinary MoE path, matching the
+        A3/A5 eligibility handling.
+        """
+        if not any(arch in model_architectures for arch in _A2_MEGA_MOE_MODEL_ARCHES):
+            return False
+        parallel = vllm_config.parallel_config
+        if (
+            not parallel.enable_expert_parallel
+            # Experts may only be split across the PCP axis.
+            or parallel.tensor_parallel_size != 1
+            or parallel.data_parallel_size != 1
+            or parallel.pipeline_parallel_size != 1
+            # DCP reuses the TP ranks when PCP is off and must span the PCP axis
+            # when it is on; neither is the validated A2 MegaMoe layout.
+            or parallel.decode_context_parallel_size != 1
+            or parallel.use_ubatching
+            or getattr(parallel, "expert_placement_strategy", "linear") != "linear"
+        ):
+            return False
+        pcp = parallel.prefill_context_parallel_size
+        if pcp < _A2_MEGA_MOE_MIN_EP_SIZE or pcp > _A2_MEGA_MOE_MAX_EP_SIZE:
+            return False
+        kv = getattr(vllm_config, "kv_transfer_config", None)
+        if kv is None or getattr(kv, "kv_role", None) != "kv_producer":
+            return False
+        model_config = vllm_config.model_config
+        if not getattr(model_config, "enforce_eager", False) or not vllm_config.use_v2_model_runner:
+            return False
+        if str(getattr(model_config, "dtype", "")) != "torch.bfloat16":
+            return False
+        # Self-check on the relation above: with TP/DP/PP pinned to 1 the EP
+        # group must be exactly the PCP axis. If vLLM ever changes how ep_size is
+        # derived, downgrade to the ordinary MoE route instead of silently
+        # selecting a wrong data layout.
+        ep_world_size = parallel.world_size_across_dp // parallel.pipeline_parallel_size
+        if ep_world_size != pcp:
+            return False
+        num_experts = int(model_config.get_num_experts())
+        if not (ep_world_size <= num_experts <= _MEGA_MOE_MAX_EXPERTS) or num_experts % ep_world_size != 0:
+            return False
+        # Read defensively: an eligibility predicate must downgrade, never raise,
+        # when a model omits one of these fields.
+        text = getattr(model_config, "hf_text_config", None)
+        if text is None:
+            return False
+        hidden_size = getattr(text, "hidden_size", None)
+        moe_intermediate_size = getattr(text, "moe_intermediate_size", None)
+        num_top_k = getattr(text, "num_experts_per_tok", None)
+        if hidden_size is None or moe_intermediate_size is None or num_top_k is None:
+            return False
+        hidden_size, moe_intermediate_size, num_top_k = (int(hidden_size), int(moe_intermediate_size), int(num_top_k))
+        if hidden_size < 1024 or hidden_size > 8192 or hidden_size % 512 != 0:
+            return False
+        if moe_intermediate_size < 256 or moe_intermediate_size > 4096 or moe_intermediate_size % 128 != 0:
+            return False
+        if num_top_k < 1 or num_top_k > 16:
+            return False
+        if AscendConfig._resolve_a2_routed_expert_quant_type(vllm_config) not in _A2_MEGA_MOE_MODEL_QUANT_TYPES:
+            return False
+        return getattr(vllm_config, "lora_config", None) is None and not parallel.enable_eplb
+
+    @staticmethod
+    def _is_megamoe_supported_by_config(vllm_config: VllmConfig) -> bool:
+        """Unified MegaMoe config eligibility check for A2, A3 and A5.
+
+        A3 and A5 MegaMoe operators are converging on the same supported
+        ranges, so they intentionally share one set of bounds; where the
+        operators currently differ, the stricter bound is applied and the
+        per-platform actuals are documented inline. A2 (910B3) is validated
+        only on the DeepSeek-V4.1-Flash W4A8 prefill envelope, handled by a
+        dedicated predicate.
         """
         # Guard against early-init phases where model_config is still None
         # (derive_and_validate may run before it is populated; other validators
@@ -1206,6 +1386,8 @@ class AscendConfig:
         if model_config is None:
             return False
         model_architectures = getattr(model_config, "architectures", None) or []
+        if get_current_hardware_profile().moe_comm_policy is MoECommPolicy.CAPACITY_AND_EXPERT_DENSITY:
+            return AscendConfig._is_a2_megamoe_supported_by_config(vllm_config, model_architectures)
         # MiniMax-family configs (MiniMaxM2/M3/...) have no moe_intermediate_size
         # field; their intermediate_size IS the MoE expert FFN width (the dense
         # layers use a separate dense_intermediate_size field). For every other

@@ -25,7 +25,7 @@ from vllm.distributed import get_tensor_model_parallel_world_size
 from vllm.model_executor.layers.fused_moe.activation import MoEActivation
 
 from vllm_ascend.ascend_forward_context import _EXTRA_CTX, use_cann_megamoe
-from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
+from vllm_ascend.device.hardware_profile import get_current_hardware_profile, HardwareCapability, MoECommPolicy
 from vllm_ascend.distributed.parallel_state import get_mc2_group
 from vllm_ascend.ops.fused_moe.dataclass.fused_experts import MoEWeights, build_fused_experts_input
 from vllm_ascend.ops.fused_moe.dataclass.moe_mlp import MoEMlpComputeInput
@@ -304,6 +304,19 @@ class AscendW4A8DynamicFusedMoEMethod(AscendMoEScheme):
         return weight_add.reshape(shape[:-1] + (shape[-1] // _INT4_VALUES_PER_BYTE,)).clone()
 
     def process_weights_after_loading(self, layer):
+        # A2 MegaMoe switches back to ordinary MC2/GMM for other forwards, so it
+        # reuses the existing TensorList layout rather than deleting the ordinary
+        # payload or keeping a second execution copy. The scheme is constructed
+        # before distributed initialization finishes (notably for the internal
+        # DSpark draft), so the route is decided here -- after the EP group
+        # exists -- instead of in __init__, keeping the weight layout and the
+        # runtime GMM/MegaMoe dispatch from disagreeing. Mirrors the lazy
+        # evaluation in w4a8_mxfp4.py.
+        current_config = get_current_vllm_config()
+        self.use_expert_weight_list = self.use_expert_weight_list or (
+            get_current_hardware_profile().moe_comm_policy is MoECommPolicy.CAPACITY_AND_EXPERT_DENSITY
+            and use_cann_megamoe(current_config)
+        )
         if self.quant_method == COMPRESSED_TENSORS_METHOD:
             self.process_weights_after_loading_compressed_tensors(layer)
         else:
